@@ -48,17 +48,15 @@ func DefaultLayout() Layout {
 // at t (as found by src). prec says how much of t is known; see [Layout.dateDir].
 //
 // The layout's own folder names are trusted (the config package validates them).
-// Album names come from the input, so one that would escape the library (possible
-// only with hostile input) falls back to the date folder.
+// Album names come from the input, so they are made portable first, which also keeps
+// them inside the library.
 func (l Layout) Dir(path string, t time.Time, prec Precision, src DateSource) string {
 	if l.Album != "" {
 		return filepath.Join(filepath.FromSlash(l.AlbumsDir), l.Album)
 	}
 	if l.KeepAlbums {
 		if album := takeout.AlbumName(path); album != "" {
-			if dir := filepath.Join(filepath.FromSlash(l.AlbumsDir), album); filepath.IsLocal(dir) {
-				return dir
-			}
+			return filepath.Join(filepath.FromSlash(l.AlbumsDir), PortableName(album))
 		}
 	}
 	if src == DateUnknown {

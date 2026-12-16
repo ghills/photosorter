@@ -139,7 +139,7 @@ With the default layout:
 | `-fallback-date 1998` | dated files as usual, undated ones in `1998/` |
 | `-album "Grandma's box"` | `Albums/Grandma's box/` |
 
-With a custom `-date-format`, a partial date fills the parts of the layout it can: `2006/01` with `-date 2019-07` gives `2019/07/`. Event and album names can't contain `/ \ : * ? " < > |`, so they work on every OS.
+With a custom `-date-format`, a partial date fills the parts of the layout it can: `2006/01` with `-date 2019-07` gives `2019/07/`. Event and album names must work on every OS, so they can't contain `/ \ : * ? " < > |`, start or end with a space, end with a dot, or be a name Windows reserves, such as `CON`.
 
 > [!NOTE]
 > Files already in the library are still skipped, so re-importing with a different `-date` won't move them.
@@ -160,17 +160,19 @@ Library/
 └── photosorter_20231012_120000.log  per-run log (dry runs log to the system temp folder)
 ```
 
-If a name is taken, the new file gets a suffix (`IMG_1234_1.jpg`). Existing files are never overwritten. Folder names and album handling are [configurable](#command-line-reference).
+If a name is taken, the new file gets a suffix (`IMG_1234_1.jpg`). Existing files are never overwritten. Characters in file and album names that some systems don't allow become `_`, so the library can be moved between them. Folder names and album handling are [configurable](#command-line-reference).
+
+Only one run can use a library at a time. A second one stops with an error and changes nothing.
 
 ## How dates are found
 
 PhotoSorter uses the first of these that works:
 
-1. **EXIF** `DateTimeOriginal`, from JPEG, TIFF and HEIC.
+1. **EXIF** `DateTimeOriginal`, or `DateTime` without one, from JPEG, TIFF and HEIC.
 2. **Sidecar `photoTakenTime`**, the capture time Google recorded.
 3. **Video recording time**, from MP4, MOV, M4V and 3GP. Apple devices store a local time with its UTC offset, which is used as is. Otherwise it's the movie header's creation time, which many encoders leave empty. This comes after the sidecar because apps that re-encode video often reset it.
 4. **Sidecar `creationTime`**, the upload time.
-5. **File name**, such as `IMG_20230514_…`, `VID-2023-05-14…`, `Screenshot_2023-05-14…` or `WhatsApp Image 2023-05-14…`.
+5. **File name**, such as `IMG_20230514_…`, `VID-2023-05-14…`, `Screenshot_2023-05-14…` or `WhatsApp Image 2023-05-14…`. Digits inside a longer number, such as `FB_IMG_1620051212345`, aren't taken for a date.
 
 If none works, the file goes to `Unknown_Date/` or gets the `-fallback-date`. `-date` overrides all of them.
 
@@ -221,7 +223,7 @@ Each file is hashed with [xxHash](https://github.com/cespare/xxhash) and checked
 - **`-rehash`** hashes every file, for when an editor changed photos without changing their size or timestamp.
 - **`-prune`** syncs, then forgets hashes whose files are gone, so they can be imported again. Deleted files otherwise stay remembered, which stops photos you removed on purpose from coming back. A prune is skipped if the library has no media or any file can't be read.
 
-A sync also runs automatically when the database is empty but the library has media (such as the first run on an existing library), or when the library holds more media than after the last run. `-no-sync` turns this off.
+A sync also runs automatically when the library has media files the database hasn't seen, such as ones added by hand or the first run on an existing library. `-no-sync` turns this off.
 
 ### Reorganize
 
@@ -272,9 +274,11 @@ Positional arguments are inputs: folders are treated like `-in`, everything else
 | `-exclude-ext <list>` | | Extensions to skip, e.g. `gif` |
 | `-skip-short-videos <s>` | 3 | Skip MP4, MOV, M4V and 3GP clips this long or shorter (motion photos). 0 keeps all. Skipped clips aren't recorded, so a lower value later imports them |
 | `-workers <n>` | 8 | Files processed at once |
-| `-max-buffer-mb <MB>` | 16 | Files up to this size are read into memory once. 0 disables. Peak memory is about workers × MB |
+| `-max-buffer-mb <MB>` | 16 | Files up to this size are kept in memory while they're imported. Larger ones go through a temp copy in the library. 0 disables. Peak memory is about workers × MB |
 
 Built-in extensions: `jpg jpeg png gif webp heic bmp tiff tif mp4 mov avi mkv webm mts 3gp m4v`. macOS `._*` files and `__MACOSX/` folders are always ignored.
+
+The summary counts files of other types it left out, by extension. Check it before deleting an export: if it lists a photo or video format, such as `.dng`, import again with `-include-ext dng`.
 
 ### Exit codes
 
@@ -282,7 +286,7 @@ Built-in extensions: `jpg jpeg png gif webp heic bmp tiff tif mp4 mov avi mkv we
 | --- | --- |
 | `0` | Everything was processed |
 | `1` | A fatal error, or some files failed (see the log) |
-| `130` | Interrupted by Ctrl-C or SIGTERM. Finished files are recorded, so run again to continue. A second Ctrl-C exits immediately |
+| `130` | Interrupted by Ctrl-C, SIGTERM or closing the terminal. Finished files are recorded, so run again to continue. A second Ctrl-C exits immediately |
 
 ## Configuration
 
@@ -313,7 +317,7 @@ gofmt -l . && go vet ./...
 go run honnef.co/go/tools/cmd/staticcheck@2024.1.1 ./...
 ```
 
-CI runs all of these on Linux and macOS.
+CI runs all of these on Linux and macOS, vets the Windows build, and cross-compiles every release target.
 
 ### How it works
 
@@ -322,19 +326,19 @@ flowchart TD
     I["Inputs: zips and folders"] --> S["source<br/>list media, index sidecars across all inputs"]
     S -- "each file, in parallel" --> importer
     subgraph importer ["importer"]
-        H["Hash content<br/>small files kept in memory"] --> C{"Claim hash in DB"}
+        H["Read once and hash<br/>small files to memory, large ones to a temp file"] --> C{"Claim hash in DB"}
         C -- "already there" --> X["Skip"]
         C -- new --> V{"Short video?"}
         V -- yes --> X
         V -- no --> D["Date<br/>EXIF → sidecar → video header → file name"]
         D --> L["Choose folder from layout"]
-        L --> W["Copy to temp file, link into place,<br/>set mtime, record hash"]
+        L --> W["Flush temp file, link into place,<br/>set mtime, record hash"]
         W --> M["XMP sidecar, if dated from JSON"]
     end
     M --> Lib[("library")]
 ```
 
-Copies go to a temp file and are hard-linked into place under a free name (or renamed over a reserved name where hard links aren't supported). With album folders on, album files are imported first, so a photo Takeout also put in a year folder lands in its album. Hashes are written to the database in batches. If a write fails, the run stops rather than import files it can't remember. Run only one import per library at a time.
+Copies go to a temp file, are flushed to the drive, and are hard-linked into place under a free name (or renamed over a reserved name where hard links aren't supported). A large file whose size matches one already seen is hashed before it's copied, so importing the same videos again writes nothing. With album folders on, album files are imported first, so a photo Takeout also put in a year folder lands in its album. Hashes are written to the database in batches. If a write fails, the run stops rather than import files it can't remember. The database stays locked while a run has it open, which is what keeps a second run out.
 
 ### Project layout
 
@@ -350,8 +354,10 @@ Copies go to a temp file and are hard-linked into place under a free name (or re
 | [`internal/xmp`](internal/xmp) | XMP sidecar writing |
 | [`internal/importer`](internal/importer) | Per-file pipeline, folder layout, atomic writes, run report |
 | [`internal/parallel`](internal/parallel) | Worker pool with a progress bar |
+| [`internal/walk`](internal/walk) | Listing a folder's files: linked roots, unreadable paths, cancellation |
+| [`internal/ctxio`](internal/ctxio) | Reads that stop on cancellation |
 | [`internal/ui`](internal/ui) | Browser interface: local server, embedded page, native file pickers |
 
 Each package's `doc.go` explains its design (`go doc ./internal/importer`).
 
-**Dependencies** (all pure Go): [xxhash](https://github.com/cespare/xxhash), [go-sqlite](https://github.com/glebarez/go-sqlite), [goexif](https://github.com/rwcarlsen/goexif), [toml](https://github.com/BurntSushi/toml), [progressbar](https://github.com/schollz/progressbar).
+**Dependencies** (all pure Go): [xxhash](https://github.com/cespare/xxhash), [go-sqlite](https://github.com/glebarez/go-sqlite), [toml](https://github.com/BurntSushi/toml), [progressbar](https://github.com/schollz/progressbar).

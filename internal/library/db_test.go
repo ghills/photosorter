@@ -1,10 +1,13 @@
 package library
 
 import (
-	"context"
-	"database/sql"
+	"bufio"
+	"bytes"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -47,6 +50,37 @@ func TestOpen_CreatesDatabase(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, DBFileName)); err != nil {
 		t.Errorf("database file not created: %v", err)
+	}
+}
+
+func TestOpen_ReportsCorruptDatabase(t *testing.T) {
+	dir := t.TempDir()
+	garbage := bytes.Repeat([]byte("not a database. "), 100)
+	if err := os.WriteFile(filepath.Join(dir, DBFileName), garbage, 0644); err != nil {
+		t.Fatal(err)
+	}
+	for name, open := range map[string]func(string) (*DB, error){"Open": Open, "OpenReadOnly": OpenReadOnly} {
+		if db, err := open(dir); err == nil || db != nil {
+			t.Errorf("%s = %v, %v; want only an error", name, db, err)
+		}
+	}
+}
+
+// A run killed at the very start leaves an empty file, which is an empty database.
+func TestOpen_EmptyDatabaseFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, DBFileName), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	for name, open := range map[string]func(string) (*DB, error){"OpenReadOnly": OpenReadOnly, "Open": Open} {
+		db, err := open(dir)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if n := count(t, db); n != 0 {
+			t.Errorf("%s: count = %d, want 0", name, n)
+		}
+		db.Close()
 	}
 }
 
@@ -231,33 +265,133 @@ func TestDB_CloseFlushesAndReportsWriteErrors(t *testing.T) {
 	}
 }
 
-func TestDB_PragmasApplyToEveryConnectionAndOddPaths(t *testing.T) {
+func TestDB_PragmasApplyAtOddPaths(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "my photos #1 100%?")
 	db := openDB(t, dir)
-
-	// Hold several connections at once so the pool opens more than one.
-	var conns []*sql.Conn
-	for i := range 3 {
-		c, err := db.sql.Conn(context.Background())
-		if err != nil {
-			t.Fatal(err)
+	for pragma, want := range map[string]string{
+		"busy_timeout": "2000",
+		"synchronous":  "1", // NORMAL
+		"journal_mode": "wal",
+		"locking_mode": "exclusive",
+	} {
+		var got string
+		if err := db.sql.QueryRow("PRAGMA " + pragma).Scan(&got); err != nil || got != want {
+			t.Errorf("%s = %q, %v; want %q", pragma, got, err, want)
 		}
-		conns = append(conns, c)
-		var timeout int
-		if err := c.QueryRowContext(context.Background(), "PRAGMA busy_timeout").Scan(&timeout); err != nil || timeout != 5000 {
-			t.Errorf("conn %d busy_timeout = %d, %v; want 5000", i, timeout, err)
-		}
-		var syncMode int
-		if err := c.QueryRowContext(context.Background(), "PRAGMA synchronous").Scan(&syncMode); err != nil || syncMode != 1 {
-			t.Errorf("conn %d synchronous = %d, %v; want 1 (NORMAL)", i, syncMode, err)
-		}
-	}
-	for _, c := range conns {
-		c.Close()
 	}
 	if _, err := os.Stat(filepath.Join(dir, DBFileName)); err != nil {
 		t.Errorf("db not created at expected path: %v", err)
 	}
+}
+
+// TestHelperProcess is not a test. It is another PhotoSorter process using the library
+// in LIBRARY_DIR, for the tests below: it records a hash, says so, and waits to be killed.
+func TestHelperProcess(t *testing.T) {
+	dir := os.Getenv("LIBRARY_DIR")
+	if dir == "" {
+		t.Skip("only runs as a helper")
+	}
+	db, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecordFile("h1", FileState{Path: "2023/a.jpg", Size: 1, ModTime: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for n := 0; n == 0; n = count(t, db) { // wait for the background writer
+	}
+	fmt.Println("ready")
+	time.Sleep(time.Minute) // not select {}, which Go ends as a deadlock
+}
+
+// startHelper runs TestHelperProcess on dir and returns once it has the library open
+// and its record written. kill ends it the way a crash would.
+func startHelper(t *testing.T, dir string) (kill func()) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperProcess$")
+	cmd.Env = append(os.Environ(), "LIBRARY_DIR="+dir)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	kill = func() { once.Do(func() { cmd.Process.Kill(); cmd.Wait() }) }
+	t.Cleanup(kill)
+	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || line != "ready\n" {
+		t.Fatalf("helper said %q, %v", line, err)
+	}
+	return kill
+}
+
+func TestOpen_OneProcessAtATime(t *testing.T) {
+	dir := t.TempDir()
+	kill := startHelper(t, dir)
+	if db, err := Open(dir); !errors.Is(err, ErrInUse) {
+		if err == nil {
+			db.Close()
+		}
+		t.Fatalf("Open while another process has the library = %v, want ErrInUse", err)
+	}
+
+	// The lock must not outlive the process, however it ended, nor its records be lost.
+	kill()
+	db := openDB(t, dir)
+	if n := count(t, db); n != 1 {
+		t.Errorf("after the other process was killed: %d hashes, want 1", n)
+	}
+}
+
+// What a killed run recorded is still only in SQLite's write-ahead log. A dry run has to
+// see it, without touching the library.
+func TestOpenReadOnly_AfterKilledRun(t *testing.T) {
+	dir := t.TempDir()
+	startHelper(t, dir)()
+	before := dirSizes(t, dir)
+	if before[DBFileName+walSuffix] == 0 {
+		t.Fatalf("no write-ahead log to test with: %v", before)
+	}
+
+	t.Setenv("TMPDIR", t.TempDir())
+	ro, err := OpenReadOnly(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := ro.Claim("h1"); ok || err != nil {
+		t.Errorf("Claim of a hash in the log = %v, %v; want it recognised", ok, err)
+	}
+	if files, err := ro.Files(); len(files) != 1 || err != nil {
+		t.Errorf("Files = %v, %v; want one", files, err)
+	}
+	if err := ro.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if after := dirSizes(t, dir); !maps.Equal(after, before) {
+		t.Errorf("opening read-only changed the library: %v, want %v", after, before)
+	}
+	if left := dirSizes(t, os.TempDir()); len(left) != 0 {
+		t.Errorf("left temporary files behind: %v", left)
+	}
+}
+
+// dirSizes returns the size of every entry in dir.
+func dirSizes(t *testing.T, dir string) map[string]int64 {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sizes := make(map[string]int64)
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sizes[e.Name()] = info.Size()
+	}
+	return sizes
 }
 
 func TestDB_PruneReadOnlyWritesNothing(t *testing.T) {
@@ -307,5 +441,41 @@ func TestDB_SetFilename(t *testing.T) {
 	}
 	if n := count(t, db); n != 1 {
 		t.Errorf("count = %d, want 1", n)
+	}
+}
+
+// An import that follows a sync in the same run relies on seeing what the sync recorded.
+func TestFiles_IncludesQueuedRecords(t *testing.T) {
+	db := openDB(t, t.TempDir())
+	const n = 3 * maxBatch
+	for i := 0; i < n; i++ {
+		name := fmt.Sprintf("%d.jpg", i)
+		if err := db.RecordFile(name, FileState{Path: name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.SetLibraryFiles(n); err != nil {
+		t.Fatal(err)
+	}
+	files, complete, err := db.CompleteFiles()
+	if err != nil || len(files) != n || !complete {
+		t.Errorf("CompleteFiles = %d files, %v, %v; want all %d", len(files), complete, err, n)
+	}
+}
+
+// A failed write must not leave Files waiting for records that will never be written.
+func TestFiles_AfterFailedWrite(t *testing.T) {
+	db := openDB(t, t.TempDir())
+	if _, err := db.sql.Exec("DROP TABLE processed_hashes"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecordFile("h", FileState{Path: "a.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+	if files, err := db.Files(); err != nil || len(files) != 0 {
+		t.Errorf("Files = %v, %v; want none", files, err)
+	}
+	if db.Err() == nil {
+		t.Error("the write failure was lost")
 	}
 }

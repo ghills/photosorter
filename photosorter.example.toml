@@ -31,7 +31,7 @@
 # reorganize = false
 
 # Never sync the library automatically (-no-sync). Normally PhotoSorter syncs on its
-# own when the library has files but the database is empty.
+# own when the library has files the database hasn't seen, such as ones added by hand.
 # no_sync = false
 
 # Don't write XMP sidecars (-no-xmp). Normally a file dated from its Takeout JSON
@@ -45,8 +45,9 @@
 # Number of files processed at once (-workers).
 # workers = 8
 
-# Files up to this many MB are read into memory once and reused for hashing, date
-# detection and copying (-max-buffer-mb). 0 disables. Peak memory ≈ workers × this.
+# Files up to this many MB are kept in memory while they're imported (-max-buffer-mb).
+# Larger ones go through a temp copy in the library. 0 disables. Peak memory ≈ workers ×
+# this.
 # max_buffer_mb = 16
 
 # IANA time zone used to turn Google's timestamps into dates (-tz). Defaults to this

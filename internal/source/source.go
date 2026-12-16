@@ -8,6 +8,10 @@ package source
 
 import (
 	"io"
+	"path/filepath"
+	"strings"
+
+	"photosorter/internal/media"
 )
 
 // File is one media file from a source.
@@ -39,6 +43,11 @@ type Source interface {
 	// missing from Files.
 	Warnings() []string
 
+	// Ignored counts the files left out because the media filter doesn't accept their
+	// type, by lower-case extension ("" for none). Sidecars and files that nobody would
+	// miss aren't counted.
+	Ignored() map[string]int
+
 	// Close releases the source's resources. Files must not be opened afterwards.
 	Close() error
 }
@@ -47,5 +56,17 @@ type Source interface {
 func CloseAll(sources []Source) {
 	for _, s := range sources {
 		s.Close()
+	}
+}
+
+// ignoredFiles counts files by extension, for [Source.Ignored].
+type ignoredFiles map[string]int
+
+// exportIndex is the web page Takeout puts in every export.
+const exportIndex = "archive_browser.html"
+
+func (c ignoredFiles) add(name string) {
+	if !media.IsClutter(name) && filepath.Base(name) != exportIndex {
+		c[strings.ToLower(filepath.Ext(name))]++
 	}
 }

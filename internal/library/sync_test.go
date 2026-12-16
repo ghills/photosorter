@@ -50,7 +50,7 @@ func countMedia(t *testing.T, dir string, filter media.Filter) int {
 
 func TestHash_MatchesHashBytes(t *testing.T) {
 	content := bytes.Repeat([]byte("abc"), 10000)
-	got, err := Hash(bytes.NewReader(content))
+	got, err := Hash(context.Background(), bytes.NewReader(content))
 	if err != nil || got != HashBytes(content) {
 		t.Errorf("Hash = %s, %v; HashBytes = %s", got, err, HashBytes(content))
 	}
@@ -152,6 +152,71 @@ func TestSync_StopsOnCancel(t *testing.T) {
 	if ok, _ := has(db, hashOf("a")); ok {
 		t.Error("files were hashed after cancellation")
 	}
+}
+
+// Hashing a large video takes a while; cancelling must not wait for it.
+func TestHash_StopsOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	endless := readerFunc(func(b []byte) (int, error) {
+		cancel()
+		return len(b), nil
+	})
+	if _, err := Hash(ctx, endless); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want context.Canceled", err)
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(b []byte) (int, error) { return f(b) }
+
+// The library folder is often a symlink to another drive.
+func TestSync_SymlinkedLibrary(t *testing.T) {
+	dir := t.TempDir()
+	lib := filepath.Join(dir, "real")
+	writeFiles(t, lib, map[string]string{"2023/a.jpg": "a"})
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(lib, link); err != nil {
+		t.Skip(err)
+	}
+	db := openDB(t, link)
+	if res, err := Sync(context.Background(), scan(t, link), db, syncOpts()); err != nil || res.Hashed != 1 {
+		t.Errorf("through the link: %+v, %v; want 1 hashed", res, err)
+	}
+	// Paths are stored relative to the library, so either name finds the same records.
+	if res, err := Sync(context.Background(), scan(t, lib), db, syncOpts()); err != nil || res.Unchanged != 1 {
+		t.Errorf("directly: %+v, %v; want 1 unchanged", res, err)
+	}
+}
+
+func TestUnrecorded(t *testing.T) {
+	lib := t.TempDir()
+	writeFiles(t, lib, map[string]string{"2023/a.jpg": "a", "2023/b.jpg": "b"})
+	db := openDB(t, lib)
+	check := func(when string, want int, wantOK bool) {
+		t.Helper()
+		if n, ok, err := Unrecorded(scan(t, lib), db); n != want || ok != wantOK || err != nil {
+			t.Errorf("%s: Unrecorded = %d, %v, %v; want %d, %v", when, n, ok, err, want, wantOK)
+		}
+	}
+	check("before any sync", 2, true)
+	if _, err := Sync(context.Background(), scan(t, lib), db, syncOpts()); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	db = openDB(t, lib)
+	check("after a sync", 0, true)
+
+	// Swapping one file for another leaves the count the same.
+	os.Remove(filepath.Join(lib, "2023", "a.jpg"))
+	writeFiles(t, lib, map[string]string{"mine/c.jpg": "c"})
+	check("one added, one deleted", 1, true)
+
+	// A database from an earlier version counts files it has no paths for.
+	if err := db.SetLibraryFiles(10); err != nil {
+		t.Fatal(err)
+	}
+	check("paths missing", 0, false)
 }
 
 func TestSync_StopsOnDBFailure(t *testing.T) {

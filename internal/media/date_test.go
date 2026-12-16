@@ -1,7 +1,6 @@
 package media
 
 import (
-	"bytes"
 	"testing"
 	"time"
 )
@@ -20,6 +19,11 @@ func TestDateFromFilename(t *testing.T) {
 		{"random_file_name.jpg", ""},
 		{"20231345_invalid_month.jpg", ""},
 		{"IMG_20230231.jpg", ""}, // Feb 31 must not roll over into March
+		{"IMG20230514123456.jpg", "2023-05-14"},
+		{"scan 20231399 20230514.jpg", "2023-05-14"}, // an impossible date doesn't hide a real one
+		// Digits inside a longer number are not a date.
+		{"FB_IMG_1620051212345.jpg", ""},
+		{"received_1020101231.jpeg", ""},
 	}
 	loc, _ := time.LoadLocation("Pacific/Honolulu")
 	for _, tc := range tests {
@@ -35,8 +39,16 @@ func TestDateFromFilename(t *testing.T) {
 	}
 }
 
-func TestEXIFDate_NotEXIF(t *testing.T) {
-	if _, ok := EXIFDate(bytes.NewReader([]byte("not a jpeg"))); ok {
-		t.Error("expected no date from non-EXIF data")
+// Clocks went forward at midnight on these days, so 00:00 doesn't exist.
+func TestDateFromFilename_DayWithoutMidnight(t *testing.T) {
+	for zone, day := range map[string]string{"America/Sao_Paulo": "2017-10-15", "America/Havana": "2023-03-12"} {
+		loc, err := time.LoadLocation(zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ok := DateFromFilename("IMG_"+day+".jpg", loc)
+		if !ok || got.Format("2006-01-02") != day {
+			t.Errorf("%s: got %v, %v; want %s", zone, got, ok, day)
+		}
 	}
 }

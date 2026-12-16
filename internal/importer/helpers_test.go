@@ -58,12 +58,14 @@ func (f failingFile) OpenSidecar() (io.ReadCloser, bool) { return nil, false }
 type listSource struct {
 	files    []source.File
 	warnings []string
+	ignored  map[string]int
 }
 
-func (s listSource) Name() string         { return "test" }
-func (s listSource) Files() []source.File { return s.files }
-func (s listSource) Warnings() []string   { return s.warnings }
-func (s listSource) Close() error         { return nil }
+func (s listSource) Name() string            { return "test" }
+func (s listSource) Files() []source.File    { return s.files }
+func (s listSource) Warnings() []string      { return s.warnings }
+func (s listSource) Ignored() map[string]int { return s.ignored }
+func (s listSource) Close() error            { return nil }
 
 // sourceOf wraps files in a single source.
 func sourceOf(files ...source.File) []source.Source {

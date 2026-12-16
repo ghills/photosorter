@@ -126,6 +126,10 @@ func TestValidate_Rejects(t *testing.T) {
 		"empty unknown":       func(c *Config) { c.Layout.UnknownDir = "" },
 		"bad albums mode":     func(c *Config) { c.Layout.Albums = "sometimes" },
 		"escaping albums dir": func(c *Config) { c.Layout.AlbumsDir = ".." },
+		"slash in album":      func(c *Config) { c.Zips = []string{"x.zip"}; c.Manual.Album = "a/b" },
+		"space around event":  func(c *Config) { c.Zips = []string{"x.zip"}; c.Manual.Event = " Hawaii" },
+		"dot after event":     func(c *Config) { c.Zips = []string{"x.zip"}; c.Manual.Event = "Hawaii." },
+		"Windows device name": func(c *Config) { c.Zips = []string{"x.zip"}; c.Manual.Album = "con" },
 	}
 	for name, mutate := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -147,6 +151,7 @@ func TestValidate_Accepts(t *testing.T) {
 		"zip only":               func(c *Config) { c.Sync = false; c.Zips = []string{"x.zip"} },
 		"reorganize only":        func(c *Config) { c.Sync = false; c.Reorganize = true },
 		"zone":                   func(c *Config) { c.TimeZone = "America/New_York" },
+		"album name":             func(c *Config) { c.Zips = []string{"x.zip"}; c.Manual.Album = "Grandma's box, 1998" },
 	}
 	for name, mutate := range tests {
 		t.Run(name, func(t *testing.T) {

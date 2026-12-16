@@ -21,18 +21,13 @@ func modTime(date dated, loc *time.Location) (time.Time, bool) {
 	case DateUnknown:
 		return time.Time{}, false
 	case DateForced, DateFallback:
-		t = wallClockIn(t, loc)
+		t = media.WallClockIn(t, loc)
 	case DateFromEXIF:
 		if !media.EXIFHasZone(t) {
-			t = wallClockIn(t, loc)
+			t = media.WallClockIn(t, loc)
 		}
 	}
 	return t, !t.IsZero()
-}
-
-// wallClockIn returns the time in loc that shows the same date and clock time as t.
-func wallClockIn(t time.Time, loc *time.Location) time.Time {
-	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), loc)
 }
 
 // setModTime gives the file at path the modification time for date, leaving its

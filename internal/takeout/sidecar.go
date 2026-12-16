@@ -5,9 +5,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
-	"sync"
 	"unicode/utf8"
 )
 
@@ -33,9 +31,12 @@ const (
 	// Takeout truncates sidecar names so they fit in 51 characters including ".json".
 	sidecarStemLimit = 46
 
-	// A truncated stem must be at least this long to be accepted as a prefix match,
-	// which keeps short names from matching unrelated sidecars.
+	// A stem truncated elsewhere must be at least this long to be accepted, which keeps
+	// short names from matching unrelated sidecars.
 	minTruncatedStem = 40
+
+	// No filesystem allows a longer name, though a hostile zip can claim one.
+	maxNameLength = 255
 )
 
 // editedSuffixes are the (localized) markers Google adds to edited copies.
@@ -52,92 +53,53 @@ func IsSidecar(name string) bool {
 	return strings.EqualFold(filepath.Ext(name), ".json")
 }
 
-// SidecarIndex maps directories to the sidecars inside them.
+// SidecarIndex holds every sidecar found while scanning sources, by path.
 //
 // Populate it with [SidecarIndex.Add] while scanning sources, then look sidecars up
 // with [SidecarIndex.Find]. All Add calls must finish before concurrent Find calls
 // begin; Find itself is safe for concurrent use.
 type SidecarIndex struct {
-	byDir map[string]*sidecarDir
-}
-
-type sidecarDir struct {
-	open map[string]Opener
-
-	mu    sync.Mutex
-	names []string // sorted keys of open, built lazily for prefix matching
+	byPath map[string]Opener
 }
 
 // NewSidecarIndex returns an empty index.
 func NewSidecarIndex() *SidecarIndex {
-	return &SidecarIndex{byDir: make(map[string]*sidecarDir)}
+	return &SidecarIndex{byPath: make(map[string]Opener)}
 }
 
 // Add registers the sidecar at p (forward slashes). If the same path is added twice,
 // the first registration wins.
 func (x *SidecarIndex) Add(p string, open Opener) {
-	dir, name := path.Split(p)
-	d := x.byDir[dir]
-	if d == nil {
-		d = &sidecarDir{open: make(map[string]Opener)}
-		x.byDir[dir] = d
-	}
-	if _, exists := d.open[name]; !exists {
-		d.open[name] = open
-		d.mu.Lock()
-		d.names = nil
-		d.mu.Unlock()
+	if _, exists := x.byPath[p]; !exists {
+		x.byPath[p] = open
 	}
 }
 
 // Find opens the sidecar describing the media file at p (forward slashes), if any.
 // The sidecar must be in the same directory as the media file.
+//
+// Every name Takeout may have used is looked up directly, so the cost doesn't depend on
+// how many sidecars there are. That matters for the many files that have none.
 func (x *SidecarIndex) Find(p string) (io.ReadCloser, bool) {
 	if x == nil {
 		return nil, false
 	}
 	dir, name := path.Split(p)
-	d := x.byDir[dir]
-	if d == nil {
-		return nil, false
-	}
-
 	variants := mediaNameVariants(name)
-
-	// Exact names first: cheap map lookups.
-	for _, v := range variants {
-		for _, cand := range sidecarCandidates(v) {
-			if open, ok := d.open[cand]; ok {
-				if rc, err := open(); err == nil {
-					return rc, true
+	// Names Takeout is known to use come first, for every variant, then other
+	// truncations.
+	for _, candidates := range []func(string) []string{sidecarCandidates, truncatedCandidates} {
+		for _, v := range variants {
+			for _, cand := range candidates(v) {
+				if open, ok := x.byPath[dir+cand]; ok {
+					if rc, err := open(); err == nil {
+						return rc, true
+					}
 				}
 			}
 		}
 	}
-
-	// Then truncated names, which can't be predicted exactly.
-	names := d.sortedNames()
-	for _, v := range variants {
-		if match, ok := findTruncated(names, v); ok {
-			if rc, err := d.open[match](); err == nil {
-				return rc, true
-			}
-		}
-	}
 	return nil, false
-}
-
-func (d *sidecarDir) sortedNames() []string {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.names == nil {
-		d.names = make([]string, 0, len(d.open))
-		for n := range d.open {
-			d.names = append(d.names, n)
-		}
-		sort.Strings(d.names)
-	}
-	return d.names
 }
 
 // mediaNameVariants returns the names whose sidecar may describe name: the name itself,
@@ -187,46 +149,23 @@ func sidecarCandidates(name string) []string {
 		// Sidecars named after the media stem rather than the full file name.
 		cands = append(cands, stem+".json", stem+supplementalSuffix+".json")
 	}
-
-	seen := make(map[string]bool, len(cands))
-	out := cands[:0]
-	for _, c := range cands {
-		if !seen[c] {
-			seen[c] = true
-			out = append(out, c)
-		}
-	}
-	return out
+	return cands
 }
 
-// findTruncated looks for a sidecar whose name is a truncated form of the name Takeout
-// would have generated for the media file. It requires the same duplicate counter and
-// a long shared prefix, and prefers the longest match.
-func findTruncated(names []string, name string) (string, bool) {
+// truncatedCandidates lists the sidecar names that are the full name, with
+// supplementalSuffix, cut off at a length other than the usual one, longest first. There
+// are none if the full name is short enough to need no truncation.
+func truncatedCandidates(name string) []string {
 	base, counter := splitCounter(name)
-	full := base + supplementalSuffix
-	if utf8.RuneCountInString(full) <= sidecarStemLimit {
-		return "", false // short enough that no truncation would have happened
+	full := []rune(base + supplementalSuffix)
+	if len(full) <= sidecarStemLimit {
+		return nil
 	}
-
-	best, bestLen := "", 0
-	for _, sn := range names {
-		if !strings.HasSuffix(sn, ".json") {
-			continue
-		}
-		stem, sCounter := cutCounter(strings.TrimSuffix(sn, ".json"))
-		if sCounter != counter {
-			continue
-		}
-		n := utf8.RuneCountInString(stem)
-		if n < minTruncatedStem || n <= bestLen {
-			continue
-		}
-		if strings.HasPrefix(full, stem) { // also covers stems that cut into the media name itself
-			best, bestLen = sn, n
-		}
+	var cands []string
+	for n := min(len(full), maxNameLength); n >= minTruncatedStem; n-- {
+		cands = append(cands, string(full[:n])+counter+".json")
 	}
-	return best, best != ""
+	return cands
 }
 
 func truncateRunes(s string, n int) string {

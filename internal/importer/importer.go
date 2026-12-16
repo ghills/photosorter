@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"photosorter/internal/library"
@@ -28,9 +29,9 @@ type Options struct {
 	// Workers is the number of files processed concurrently (minimum 1).
 	Workers int
 
-	// BufferLimit is the largest file, in bytes, read fully into memory so hashing,
-	// date detection and the copy share a single read. Larger files are read once per
-	// step. Zero disables buffering. Peak memory is roughly Workers × BufferLimit.
+	// BufferLimit is the largest file, in bytes, read fully into memory. Larger files
+	// go through a temp copy on disk instead (see Importer.read). Zero disables
+	// buffering. Peak memory is roughly Workers × BufferLimit.
 	BufferLimit int64
 
 	// SkipVideosUpTo skips MP4, MOV, M4V and 3GP videos no longer than this. Zero
@@ -68,6 +69,9 @@ type Importer struct {
 	// bufPool recycles read buffers so buffering a file that turns out to be a
 	// duplicate doesn't cost an allocation.
 	bufPool sync.Pool
+
+	sizes     *sizeIndex
+	tempCount atomic.Int64 // numbers temp copies
 }
 
 // New returns an Importer that records imported content in db.
@@ -81,7 +85,7 @@ func New(db *library.DB, opts Options) *Importer {
 	if opts.Layout == (Layout{}) {
 		opts.Layout = DefaultLayout()
 	}
-	return &Importer{db: db, opts: opts}
+	return &Importer{db: db, opts: opts, sizes: newSizeIndex(db)}
 }
 
 // FilesFailedError is returned by [Importer.Run] when the run finished but some files
@@ -114,6 +118,11 @@ func (im *Importer) Run(ctx context.Context, sources []source.Source) (Report, e
 			t.add(func(r *Report) { r.Unreadable++ })
 			im.opts.Log.Printf("Skipped unreadable path: %s", w)
 		}
+		t.add(func(r *Report) {
+			for ext, n := range src.Ignored() {
+				r.Ignored[ext] += n
+			}
+		})
 	}
 	for _, b := range im.batches(sources) {
 		if ctx.Err() != nil || im.db.Err() != nil {

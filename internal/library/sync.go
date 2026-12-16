@@ -14,18 +14,34 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 
+	"photosorter/internal/ctxio"
 	"photosorter/internal/media"
 	"photosorter/internal/parallel"
+	"photosorter/internal/walk"
 )
 
-// Hash returns the content hash used to recognise duplicate media.
-func Hash(r io.Reader) (string, error) {
-	h := xxhash.New()
-	if _, err := io.Copy(h, r); err != nil {
+// Hash returns the content hash used to recognise duplicate media. It stops with ctx's
+// error if ctx is cancelled.
+func Hash(ctx context.Context, r io.Reader) (string, error) {
+	h := NewHasher()
+	if _, err := io.Copy(h, ctxio.Reader(ctx, r)); err != nil {
 		return "", err
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return h.Sum(), nil
 }
+
+// Hasher computes [Hash] of what is written to it, for hashing content on its way
+// somewhere else.
+type Hasher struct{ d *xxhash.Digest }
+
+// NewHasher returns an empty Hasher.
+func NewHasher() Hasher { return Hasher{xxhash.New()} }
+
+// Write adds b to the hash. It never fails.
+func (h Hasher) Write(b []byte) (int, error) { return h.d.Write(b) }
+
+// Sum returns the hash of everything written so far.
+func (h Hasher) Sum() string { return hex.EncodeToString(h.d.Sum(nil)) }
 
 // HashBytes is [Hash] for content already in memory.
 func HashBytes(b []byte) string {
@@ -43,25 +59,47 @@ type Media struct {
 }
 
 // Scan lists the media files under dir. Unreadable paths are reported rather than
-// stopping the walk; a missing dir is reported the same way. It returns early with
+// stopping the walk; a missing dir has no files. It returns early with
 // ctx's error if ctx is cancelled.
 func Scan(ctx context.Context, dir string, filter media.Filter) (Media, error) {
 	m := Media{Root: dir}
-	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		switch {
-		case err != nil:
-			if p != dir || !errors.Is(err, fs.ErrNotExist) {
-				m.Unreadable = append(m.Unreadable, fmt.Sprintf("%s: %v", p, err))
-			}
-		case !d.IsDir() && filter.MatchIn(dir, p):
+	err := walk.Files(ctx, dir, func(p, rel string, _ fs.DirEntry) {
+		if filter.Match(rel) {
 			m.Paths = append(m.Paths, p)
 		}
-		return nil
+	}, func(p string, err error) {
+		// A library that doesn't exist yet is simply empty.
+		if filepath.Clean(p) != filepath.Clean(dir) || !errors.Is(err, fs.ErrNotExist) {
+			m.Unreadable = append(m.Unreadable, fmt.Sprintf("%s: %v", p, err))
+		}
 	})
 	return m, err
+}
+
+// Unrecorded returns how many of the files in m db has never seen at their path, so a
+// file added by hand is noticed even if another was deleted. ok is false if db can't
+// tell (see [DB.CompleteFiles]).
+func Unrecorded(m Media, db *DB) (n int, ok bool, err error) {
+	stored, ok, err := db.CompleteFiles()
+	if err != nil || !ok {
+		return 0, false, err
+	}
+	for _, p := range m.Paths {
+		if _, seen := stored[m.rel(p)]; !seen {
+			n++
+		}
+	}
+	return n, true, nil
+}
+
+// rel returns path relative to the library root, slash-separated, as the database
+// stores it.
+func (m Media) rel(path string) string {
+	rel, err := filepath.Rel(m.Root, path)
+	if err != nil {
+		rel = path
+	}
+	return filepath.ToSlash(rel)
 }
 
 // SyncOptions configures [Sync].
@@ -97,9 +135,9 @@ type SyncResult struct {
 // Sync hashes the library's media files (as found by [Scan]) and records them in db,
 // so content already in the library is recognised as a duplicate. Files whose path,
 // size and modification time match [DB.Files] are not hashed again unless
-// [SyncOptions.Rehash] is set; paths no longer in the library are dropped from it. On success it also
-// stores the number of files as [DB.LibraryFiles]. It returns early with ctx's error
-// if ctx is cancelled, or with the database error if writes start failing.
+// [SyncOptions.Rehash] is set; paths no longer in the library are dropped from it. On
+// success it also stores the number of files as [DB.LibraryFiles]. It returns early with
+// ctx's error if ctx is cancelled, or with the database error if writes start failing.
 //
 // Files that cannot be read are reported in the result rather than stopping the sync:
 // they are simply not protected against re-import.
@@ -121,7 +159,8 @@ func Sync(ctx context.Context, files Media, db *DB, opts SyncOptions) (SyncResul
 		Progress: opts.Progress,
 		Label:    "Syncing library",
 	}, func(p string) {
-		hash, unchanged, rel, err := syncFile(files.Root, p, stored, opts.Rehash, db)
+		rel := files.rel(p)
+		hash, unchanged, err := syncFile(ctx, p, rel, stored, opts.Rehash, db)
 		mu.Lock()
 		defer mu.Unlock()
 		scanned[rel] = struct{}{}
@@ -171,31 +210,31 @@ func Sync(ctx context.Context, files Media, db *DB, opts SyncOptions) (SyncResul
 	return res, db.SetLibraryFiles(len(files.Paths))
 }
 
-// syncFile records the library file at path in db and returns its hash. If its path,
-// size and modification time match stored, the stored hash is used without reading the
-// file (unless rehash is set) and unchanged is true. rel is its path relative to root.
-func syncFile(root, path string, stored map[string]StoredFile, rehash bool, db *DB) (hash string, unchanged bool, rel string, err error) {
-	rel, err = filepath.Rel(root, path)
-	if err != nil {
-		rel = path
-	}
-	rel = filepath.ToSlash(rel)
+// syncFile records the library file at path in db and returns its hash. rel is its path
+// as the database stores it. If that, its size and its modification time match stored,
+// the stored hash is used without reading the file (unless rehash is set) and unchanged
+// is true.
+func syncFile(ctx context.Context, path, rel string, stored map[string]StoredFile, rehash bool, db *DB) (hash string, unchanged bool, err error) {
 	// Stat before reading, so a file changed while it is hashed looks changed next time.
 	state, err := StatFile(path, rel)
 	if err != nil {
-		return "", false, rel, err
+		return "", false, err
 	}
 	if s, ok := stored[rel]; ok && !rehash && s.FileState == state {
 		// Already in library_files; make sure the hash is known too (a no-op normally).
-		return s.Hash, true, rel, db.Record(s.Hash, filepath.Base(path))
+		return s.Hash, true, db.Record(s.Hash, filepath.Base(path))
 	}
+	if hash, err = hashFile(ctx, path); err != nil {
+		return "", false, err
+	}
+	return hash, false, db.RecordFile(hash, state)
+}
+
+func hashFile(ctx context.Context, path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", false, rel, err
+		return "", err
 	}
 	defer f.Close()
-	if hash, err = Hash(f); err != nil {
-		return "", false, rel, err
-	}
-	return hash, false, rel, db.RecordFile(hash, state)
+	return Hash(ctx, f)
 }

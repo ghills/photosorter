@@ -3,8 +3,9 @@
 //
 // For each file, [Importer.Run] does the following (see importFile):
 //
-//  1. Hash the content. Small files are read into memory once, and the later steps
-//     reuse that copy (see BufferLimit).
+//  1. Read the content and hash it. Small files are kept in memory, and larger ones
+//     are copied to a temp file on the way, so the later steps needn't read the source
+//     again (see content).
 //  2. Claim the hash in the library database. If it is already there, the file is a
 //     duplicate and nothing is written. If another worker is importing the same
 //     content, wait for it: if that import fails, this file takes over.
@@ -16,9 +17,9 @@
 //     these and a fallback date fills in when they fail.
 //  5. Choose a folder with [Layout]: an album folder, a date folder (optionally
 //     named after an event), or the unknown-date folder.
-//  6. Copy the file under a unique name, through a temp file so a failure never
-//     leaves a partial file behind. Set its modification time to its date (see
-//     modTime), then record the hash.
+//  6. Put the file under a unique name. It was written to a temp file and flushed to
+//     the drive first, so a failure never leaves a partial file behind. Set its
+//     modification time to its date (see modTime), then record the hash.
 //  7. If the date came from the Takeout sidecar, write an XMP sidecar next to the
 //     copy carrying over its capture time, location, description, people and
 //     favourite flag (see [Options.NoXMP]). A failure here is logged, but the file

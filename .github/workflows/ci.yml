@@ -28,8 +28,14 @@ jobs:
             exit 1
           fi
 
+      - name: go mod tidy
+        run: go mod tidy -diff
+
+      # The Windows-only files are vetted too, since no job runs on Windows.
       - name: go vet
-        run: go vet ./...
+        run: |
+          go vet ./...
+          GOOS=windows go vet ./...
 
       - name: staticcheck
         run: go run honnef.co/go/tools/cmd/staticcheck@2024.1.1 ./...

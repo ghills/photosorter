@@ -148,24 +148,16 @@ func (m Manual) validate() error {
 	}
 	for flag, name := range map[string]string{"event": m.Event, "album": m.Album} {
 		if name != "" && !isFolderName(name) {
-			errs = append(errs, fmt.Errorf("-%s %q must be usable as a single folder name (none of / \\ : * ? \" < > |, not . or .., no leading or trailing space)", flag, name))
+			errs = append(errs, fmt.Errorf("-%s %q must be usable as a single folder name (none of / \\ : * ? \" < > |, no space at either end, no dot at the end, and not a name Windows reserves, such as CON)", flag, name))
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// isFolderName reports whether name is safe as one folder name on any common
-// filesystem, so the library stays portable between Windows, macOS and Linux.
+// isFolderName reports whether name can be used unchanged as one folder name on any
+// common filesystem, so the library stays portable between Windows, macOS and Linux.
 func isFolderName(name string) bool {
-	if name == "." || name == ".." || strings.TrimSpace(name) != name || strings.HasSuffix(name, ".") {
-		return false
-	}
-	for _, r := range name {
-		if r < 0x20 || strings.ContainsRune(`/\:*?"<>|`, r) {
-			return false
-		}
-	}
-	return name != "" && filepath.IsLocal(name)
+	return name == importer.PortableName(name) && strings.TrimSpace(name) == name
 }
 
 // Layout controls the library's folder structure.

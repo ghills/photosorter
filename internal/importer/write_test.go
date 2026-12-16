@@ -1,43 +1,68 @@
 package importer
 
 import (
-	"context"
 	"errors"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"photosorter/internal/xmp"
 )
 
-func TestWriteFile_PicksFreeNames(t *testing.T) {
-	dir, tmp := t.TempDir(), t.TempDir()
-	for i, want := range []string{"test.jpg", "test_1.jpg", "test_2.jpg"} {
-		got, err := writeFile(context.Background(), newMemFile("x.jpg", string(rune('a'+i))), filepath.Join(dir, "test.jpg"), tmp)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got != filepath.Join(dir, want) {
-			t.Errorf("writeFile = %q, want %q", got, want)
-		}
+func TestWriteTemp_FailureLeavesNothingBehind(t *testing.T) {
+	im, _ := newTestImporter(t, Options{})
+	if err := im.cleanTempDir(); err != nil {
+		t.Fatal(err)
 	}
-	if b, _ := os.ReadFile(filepath.Join(dir, "test.jpg")); string(b) != "a" {
-		t.Errorf("first file overwritten: %q", b)
+	boom := errors.New("boom")
+	_, err := im.writeTemp(func(w io.Writer) error {
+		io.WriteString(w, "half of it")
+		return boom
+	})
+	if !errors.Is(err, boom) {
+		t.Errorf("err = %v, want the write's error", err)
 	}
-	if entries, _ := os.ReadDir(tmp); len(entries) != 0 {
-		t.Errorf("left %d temp files", len(entries))
+	if left := listDir(t, im.tempDir()); len(left) != 0 {
+		t.Errorf("left behind %v", left)
 	}
 }
 
-func TestWriteFile_FailureLeavesNothingBehind(t *testing.T) {
-	dir := t.TempDir()
-	if _, err := writeFile(context.Background(), failingFile{"a.jpg"}, filepath.Join(dir, "a.jpg"), dir); err == nil {
-		t.Fatal("expected an error")
+func TestRun_ClearsCopiesOfAnInterruptedRun(t *testing.T) {
+	im, _ := newTestImporter(t, Options{})
+	if err := os.MkdirAll(im.tempDir(), 0755); err != nil {
+		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := writeFile(ctx, newMemFile("b.jpg", "data"), filepath.Join(dir, "b.jpg"), dir); !errors.Is(err, context.Canceled) {
-		t.Fatalf("err = %v, want context.Canceled", err)
+	// The name the next run's first copy gets, so it must be gone by then.
+	os.WriteFile(filepath.Join(im.tempDir(), "copy-1.tmp"), []byte("half a photo"), 0644)
+	run(t, im, sourceOf(newMemFile("IMG_20230101.jpg", "photo")))
+	if got := readFile(t, im.opts.Library, "2023/2023-01-01", "IMG_20230101.jpg"); got != "photo" {
+		t.Errorf("imported %q", got)
 	}
-	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
-		t.Errorf("left behind %d entries", len(entries))
+	if left := listDir(t, im.tempDir()); len(left) != 0 {
+		t.Errorf("left behind %v", left)
+	}
+}
+
+func TestWriteSidecar_NeverReplaces(t *testing.T) {
+	im, _ := newTestImporter(t, Options{})
+	if err := im.cleanTempDir(); err != nil {
+		t.Fatal(err)
+	}
+	photo := filepath.Join(im.opts.Library, "a.jpg")
+	path, err := im.writeSidecar(photo, xmp.Fields{Description: "first"})
+	if err != nil || path != photo+".xmp" {
+		t.Fatalf("writeSidecar = %q, %v", path, err)
+	}
+	if _, err := im.writeSidecar(photo, xmp.Fields{Description: "second"}); !errors.Is(err, fs.ErrExist) {
+		t.Errorf("err = %v, want fs.ErrExist", err)
+	}
+	if got := readFile(t, path); !strings.Contains(got, "first") {
+		t.Errorf("sidecar was replaced:\n%s", got)
+	}
+	if left := listDir(t, im.tempDir()); len(left) != 0 {
+		t.Errorf("left behind %v", left)
 	}
 }

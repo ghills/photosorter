@@ -77,11 +77,23 @@ type Timestamp struct {
 	Formatted string `json:"formatted"`
 }
 
+// Bounds on a believable timestamp: from the first photograph to a date no import will
+// see. They keep a corrupt value from making a folder for the year 30000.
+var (
+	earliestTime = time.Date(1826, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
+	latestTime   = time.Date(2200, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
+)
+
 // Time returns the timestamp as a time.Time. It reports false when the value is
-// missing, malformed, or not after the Unix epoch (Takeout writes "0" for unknown).
+// missing, malformed, implausible or unknown.
+//
+// Scans of old photos can be dated before 1970 in Google Photos, which gives a negative
+// timestamp. Takeout writes "0" for unknown, so a negative value within a day of that
+// is also taken as unknown: it's a zero that went through a time zone conversion.
 func (t Timestamp) Time() (time.Time, bool) {
+	const day = 24 * 60 * 60
 	secs, err := strconv.ParseInt(t.Timestamp, 10, 64)
-	if err != nil || secs <= 0 {
+	if err != nil || (secs > -day && secs <= 0) || secs < earliestTime || secs >= latestTime {
 		return time.Time{}, false
 	}
 	return time.Unix(secs, 0), true

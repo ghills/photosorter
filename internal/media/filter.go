@@ -3,6 +3,7 @@ package media
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -88,15 +89,22 @@ func (f Filter) Extensions() []string {
 // Pass paths relative to the folder being scanned (see [Filter.MatchIn]) so that the
 // location of that folder itself cannot affect the result.
 func (f Filter) Match(name string) bool {
-	if strings.HasPrefix(filepath.Base(name), "._") {
-		return false
-	}
-	for _, part := range strings.Split(filepath.ToSlash(name), "/") {
-		if part == "__MACOSX" {
-			return false
-		}
-	}
-	return f.exts[strings.ToLower(filepath.Ext(name))]
+	return f.exts[strings.ToLower(filepath.Ext(name))] && !isMacMetadata(name)
+}
+
+// isMacMetadata reports whether name is an AppleDouble file or in a "__MACOSX" folder.
+func isMacMetadata(name string) bool {
+	return strings.HasPrefix(filepath.Base(name), "._") ||
+		slices.Contains(strings.Split(filepath.ToSlash(name), "/"), "__MACOSX")
+}
+
+// IsClutter reports whether the file at name is something an operating system leaves
+// behind rather than anything a person would miss: hidden files, macOS metadata and
+// Windows' folder settings. name is a path as for [Filter.Match].
+func IsClutter(name string) bool {
+	base := filepath.Base(name)
+	return strings.HasPrefix(base, ".") || isMacMetadata(name) ||
+		strings.EqualFold(base, "Thumbs.db") || strings.EqualFold(base, "desktop.ini")
 }
 
 // MatchIn is [Filter.Match] for a path found while walking root: only the part of

@@ -9,16 +9,17 @@ import (
 // photosFolder is the Takeout folder that holds the Google Photos export.
 const photosFolder = "Google Photos"
 
-// dateFolder matches the YYYY-MM-DD folders older Takeout exports use instead of albums.
-var dateFolder = regexp.MustCompile(`^(?:19|20)\d{2}-\d{2}-\d{2}$`)
+// generatedFolder matches the folders Google makes itself: "Photos from 2023", and the
+// YYYY-MM-DD folders of older exports. The whole name has to match, since an album can
+// be called "Photos from Grandma".
+var generatedFolder = regexp.MustCompile(`^(?:Photos from \d{4}|(?:19|20)\d{2}-\d{2}-\d{2})$`)
 
 // AlbumName returns the user-created album a Takeout file belongs to, or "" if it
 // is not in one.
 //
 // Takeout places media at "Takeout/Google Photos/<folder>/<file>". <folder> is an
-// album unless it is one of the folders Google generates itself: "Photos from 2023"
-// style year folders and YYYY-MM-DD date folders. Names that are not usable as a
-// single folder name (".", "..") are ignored.
+// album unless it is one Google generates (see generatedFolder). Names that can't be a
+// folder (".", "..") are ignored.
 func AlbumName(path string) string {
 	parts := strings.Split(filepath.ToSlash(path), "/")
 	// Need "Google Photos", the folder, and the file name.
@@ -27,10 +28,7 @@ func AlbumName(path string) string {
 			continue
 		}
 		folder := parts[i+1]
-		switch {
-		case strings.HasPrefix(folder, "Photos from "),
-			dateFolder.MatchString(folder),
-			folder == "", folder == ".", folder == "..":
+		if folder == "" || folder == "." || folder == ".." || generatedFolder.MatchString(folder) {
 			continue
 		}
 		return folder
