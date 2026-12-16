@@ -3,12 +3,13 @@ package library
 import (
 	"database/sql"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 
-	_ "github.com/glebarez/go-sqlite" // registers the pure-Go "sqlite" driver
+	"github.com/glebarez/go-sqlite" // also registers the pure-Go "sqlite" driver
 )
 
 // DBFileName is the cache file PhotoSorter keeps at the root of the library.
@@ -24,6 +25,9 @@ const (
 )
 
 var errClosed = errors.New("library database is closed")
+
+// ErrInUse is returned by [Open] when another PhotoSorter process has the library open.
+var ErrInUse = errors.New("another PhotoSorter run is using this library")
 
 // DB records the content hash of every file in the library, so content that is
 // already present is never imported again.
@@ -67,61 +71,105 @@ type DB struct {
 	// err holds the first background write failure.
 	errMu sync.Mutex
 	err   error
-}
 
-// claim is an in-flight import of a hash. done is closed once the claim is recorded,
-// kept or released.
-type claim struct{ done chan struct{} }
+	// snapshot is the temporary folder holding the copy a read-only database was opened
+	// from, or "" (see [OpenReadOnly]).
+	snapshot string
+}
 
 type record struct {
 	hash     string
 	filename string
 	file     *FileState // also stored in library_files if set
-}
 
-// FileState identifies one version of a file in the library: if a file at Path still
-// has this Size and ModTime, its content is taken to be unchanged.
-type FileState struct {
-	Path    string // relative to the library root, slash-separated
-	Size    int64
-	ModTime int64 // Unix nanoseconds
-}
-
-// StatFile returns the FileState of the file at path, which is relPath relative to
-// the library root.
-func StatFile(path, relPath string) (FileState, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return FileState{}, err
-	}
-	return FileState{Path: filepath.ToSlash(relPath), Size: info.Size(), ModTime: info.ModTime().UnixNano()}, nil
-}
-
-// StoredFile is what the database knows about a file in the library.
-type StoredFile struct {
-	FileState
-	Hash string
+	// written, if set, makes this a marker rather than a record: it is closed once
+	// everything queued before it has been written (see waitWritten).
+	written chan struct{}
 }
 
 // Open opens (creating if needed) the database in the library folder dir. dir itself
 // is created if it does not exist.
+//
+// Only one process can have a library open at a time, until it calls [DB.Close] or
+// exits, however it exits. For any other, Open fails with [ErrInUse]. Two runs at once
+// would each import what the other is importing, and clear each other's unfinished copies.
 func Open(dir string) (*DB, error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, err
 	}
-	return open(sqliteDSN(filepath.Join(dir, DBFileName)), false, true)
+	db, err := open(sqliteDSN(filepath.Join(dir, DBFileName)), false, true)
+	if isBusy(err) {
+		return nil, ErrInUse
+	}
+	return db, err
 }
 
 // OpenReadOnly opens the database in the library folder dir without writing anything
-// to disk, for dry runs. Records are kept in memory for the rest of the run only. A
-// missing database (or library folder) behaves as an empty one.
+// to the library, for dry runs. Records are kept in memory for the rest of the run
+// only. A missing database (or library folder) behaves as an empty one.
 func OpenReadOnly(dir string) (*DB, error) {
+	empty := func() (*DB, error) { return open("file::memory:", true, true) }
 	path := filepath.Join(dir, DBFileName)
-	if _, err := os.Stat(path); err != nil {
-		return open("file::memory:", true, true)
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return empty()
+	} else if err != nil {
+		return nil, err
 	}
-	// immutable=1 reads the file without locks, journals or a shared-memory file.
-	return open("file:"+escapePath(path)+"?immutable=1", true, false)
+
+	// A run that was killed, or is still going, leaves records in the write-ahead log that
+	// aren't in the main file yet. Reading the log means writing next to it, so that is
+	// done on a copy. Otherwise, immutable=1 reads the file without locks, journals or a
+	// shared-memory file.
+	var snapshot string
+	dsn := "file:" + escapePath(path) + "?immutable=1"
+	if info, err := os.Stat(path + walSuffix); err == nil && info.Size() > 0 {
+		if snapshot, err = snapshotDB(path); err != nil {
+			return nil, err
+		}
+		dsn = "file:" + escapePath(filepath.Join(snapshot, DBFileName))
+	}
+	db, err := open(dsn, true, false)
+	if err != nil {
+		os.RemoveAll(snapshot)
+		return nil, err
+	}
+	db.snapshot = snapshot
+
+	// The driver reads nothing until the first query, so a damaged file would only show
+	// up later. A run killed while creating the database leaves one without tables.
+	var tables int
+	err = db.sql.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'processed_hashes'").Scan(&tables)
+	if err != nil || tables == 0 {
+		db.Close()
+		if err != nil {
+			return nil, err
+		}
+		return empty()
+	}
+	return db, nil
+}
+
+// walSuffix names SQLite's write-ahead log, which sits next to the database.
+const walSuffix = "-wal"
+
+// snapshotDB copies the database at path, with its write-ahead log, into a new
+// temporary folder and returns that folder.
+func snapshotDB(path string) (dir string, err error) {
+	dir, err = os.MkdirTemp("", "photosorter-*")
+	if err != nil {
+		return "", err
+	}
+	for _, suffix := range []string{"", walSuffix} {
+		data, err := os.ReadFile(path + suffix)
+		if err == nil {
+			err = os.WriteFile(filepath.Join(dir, DBFileName+suffix), data, 0600)
+		}
+		if err != nil {
+			os.RemoveAll(dir)
+			return "", err
+		}
+	}
+	return dir, nil
 }
 
 func open(dsn string, readOnly, createSchema bool) (db *DB, err error) {
@@ -129,15 +177,14 @@ func open(dsn string, readOnly, createSchema bool) (db *DB, err error) {
 	if err != nil {
 		return nil, err
 	}
-	if readOnly {
-		// Every pooled connection to :memory: would get its own empty database.
-		sqlDB.SetMaxOpenConns(1)
-	}
-	db = &DB{sql: sqlDB, readOnly: readOnly}
+	// The exclusive lock (see sqliteDSN) belongs to one connection and shuts out any other,
+	// and every connection to :memory: would get its own empty database.
+	sqlDB.SetMaxOpenConns(1)
+	opened := &DB{sql: sqlDB, readOnly: readOnly}
+	db = opened
 	defer func() {
 		if err != nil {
-			db.closeSQL()
-			db = nil
+			opened.closeSQL()
 		}
 	}()
 
@@ -182,233 +229,27 @@ func open(dsn string, readOnly, createSchema bool) (db *DB, err error) {
 	return db, nil
 }
 
-// sqliteDSN builds a URI whose pragmas apply to every pooled connection (PRAGMA
-// statements run via Exec only affect the one connection that happened to run them).
+// sqliteDSN builds the URI for a writable database.
+//
+// The exclusive locking mode is what keeps a second run out (see [Open]). It has to be
+// set before the journal mode, so that SQLite never makes the shared-memory file that
+// would let others in. That also lets the write-ahead log work on network drives. The
+// busy timeout covers another run that is just finishing.
 func sqliteDSN(path string) string {
 	return "file:" + escapePath(path) +
-		"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+		"?_pragma=busy_timeout(2000)&_pragma=locking_mode(EXCLUSIVE)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+}
+
+// isBusy reports whether err is SQLite failing to lock the database.
+func isBusy(err error) bool {
+	const sqliteBusy = 5 // SQLITE_BUSY; the bits above the low byte only add detail
+	var e *sqlite.Error
+	return errors.As(err, &e) && e.Code()&0xFF == sqliteBusy
 }
 
 // escapePath escapes the characters that are special in an SQLite URI.
 func escapePath(path string) string {
 	return strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(path)
-}
-
-// Count returns the number of hashes committed to disk.
-func (db *DB) Count() (int, error) {
-	var n int
-	err := db.sql.QueryRow("SELECT COUNT(*) FROM processed_hashes").Scan(&n)
-	return n, err
-}
-
-// LibraryFiles returns how many media files the library held after the last sync or
-// import. ok is false if that is unknown, as with databases from earlier versions.
-func (db *DB) LibraryFiles() (n int, ok bool, err error) {
-	err = db.sql.QueryRow("SELECT files FROM library_state WHERE id = 1").Scan(&n)
-	if err != nil {
-		// No row yet, or (read-only) no table yet: either way, unknown.
-		return 0, false, nil
-	}
-	return n, true, nil
-}
-
-// SetLibraryFiles stores n as [DB.LibraryFiles]. It does nothing in a read-only database.
-func (db *DB) SetLibraryFiles(n int) error {
-	if db.readOnly {
-		return nil
-	}
-	_, err := db.sql.Exec("INSERT OR REPLACE INTO library_state (id, files) VALUES (1, ?)", n)
-	return err
-}
-
-// Files returns every file recorded with [DB.RecordFile], by path. A database from an
-// earlier version has none.
-func (db *DB) Files() (map[string]StoredFile, error) {
-	files := make(map[string]StoredFile)
-	rows, err := db.sql.Query("SELECT path, size, mtime, hash FROM library_files")
-	if err != nil {
-		// Read-only databases from earlier versions have no library_files table.
-		if db.readOnly {
-			return files, nil
-		}
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var f StoredFile
-		if err := rows.Scan(&f.Path, &f.Size, &f.ModTime, &f.Hash); err != nil {
-			return nil, err
-		}
-		files[f.Path] = f
-	}
-	return files, rows.Err()
-}
-
-// ForgetFiles removes the given paths from [DB.Files], for files no longer in the
-// library. Their hashes stay recorded (see [DB.Prune]). It does nothing in a
-// read-only database.
-func (db *DB) ForgetFiles(paths []string) error {
-	if db.readOnly || len(paths) == 0 {
-		return nil
-	}
-	tx, err := db.sql.Begin()
-	if err != nil {
-		return err
-	}
-	stmt, err := tx.Prepare("DELETE FROM library_files WHERE path = ?")
-	if err != nil {
-		tx.Rollback()
-		return err
-	}
-	defer stmt.Close()
-	for _, p := range paths {
-		if _, err := stmt.Exec(p); err != nil {
-			tx.Rollback()
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-// MovePath updates [DB.Files] after the file or folder at from (relative to the
-// library root) was renamed to to, so files moved without being changed are still
-// recognised as unchanged. It does nothing in a read-only database.
-func (db *DB) MovePath(from, to string) error {
-	if db.readOnly {
-		return nil
-	}
-	from, to = filepath.ToSlash(from), filepath.ToSlash(to)
-	_, err := db.sql.Exec(`UPDATE OR REPLACE library_files SET path = ?2 || substr(path, length(?1) + 1)
-		WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'`, from, to)
-	return err
-}
-
-// SetFilename changes the file name hash is recorded under, for when a file in the
-// library is renamed. It does nothing if hash is not recorded, or in a read-only
-// database. Records still queued are not affected.
-func (db *DB) SetFilename(hash, name string) error {
-	if db.readOnly {
-		return nil
-	}
-	_, err := db.sql.Exec("UPDATE processed_hashes SET filename = ? WHERE hash = ?", name, hash)
-	return err
-}
-
-// Prune forgets every recorded hash not in keep, so content that has left the library
-// can be imported again. It returns the file names the removed hashes were recorded
-// under. Records still queued are not affected; callers should only queue hashes that
-// are in keep. In a read-only database nothing is removed from disk, but the names are
-// still returned and the hashes are forgotten for the rest of the run.
-func (db *DB) Prune(keep map[string]struct{}) ([]string, error) {
-	rows, err := db.sql.Query("SELECT hash, COALESCE(filename, '') FROM processed_hashes")
-	if err != nil {
-		return nil, err
-	}
-	var stale, names []string
-	for rows.Next() {
-		var hash, name string
-		if err := rows.Scan(&hash, &name); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if _, ok := keep[hash]; !ok {
-			stale = append(stale, hash)
-			names = append(names, name)
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(stale) == 0 {
-		return nil, nil
-	}
-
-	if !db.readOnly {
-		tx, err := db.sql.Begin()
-		if err != nil {
-			return nil, err
-		}
-		stmt, err := tx.Prepare("DELETE FROM processed_hashes WHERE hash = ?")
-		if err != nil {
-			tx.Rollback()
-			return nil, err
-		}
-		defer stmt.Close()
-		for _, hash := range stale {
-			if _, err := stmt.Exec(hash); err != nil {
-				tx.Rollback()
-				return nil, err
-			}
-		}
-		if err := tx.Commit(); err != nil {
-			return nil, err
-		}
-	}
-	for _, hash := range stale {
-		if db.readOnly {
-			db.pruned.Store(hash, true)
-		}
-		db.settle(hash, false)
-	}
-	return names, nil
-}
-
-// Claim atomically reserves hash for the caller. It returns true only for the first
-// caller to claim a hash that is not already recorded, so concurrent workers holding
-// identical content cannot both import it. If another caller holds the claim, Claim
-// waits for its outcome: false if it was recorded or kept, otherwise the claim is
-// tried again. A successful claim must be followed by [DB.Record] or [DB.Keep] (on
-// success) or [DB.Release] (on failure).
-func (db *DB) Claim(hash string) (bool, error) {
-	for {
-		c := &claim{done: make(chan struct{})}
-		v, loaded := db.known.LoadOrStore(hash, c)
-		if !loaded {
-			found, err := db.inSQL(hash)
-			switch {
-			case err != nil:
-				db.known.Delete(hash)
-			case found:
-				// Already persisted: cache it so later lookups short-circuit.
-				db.known.Store(hash, true)
-			}
-			if err != nil || found {
-				close(c.done)
-				return false, err
-			}
-			return true, nil
-		}
-		other, pending := v.(*claim)
-		if !pending {
-			return false, nil
-		}
-		<-other.done
-	}
-}
-
-// Keep marks a claimed hash as present for the rest of this run without recording it.
-func (db *DB) Keep(hash string) {
-	db.settle(hash, true)
-}
-
-// Release drops a claim that was not followed by Record or Keep, so a caller waiting
-// in Claim can import the same content instead.
-func (db *DB) Release(hash string) {
-	db.settle(hash, false)
-}
-
-// settle ends any in-flight claim on hash, leaving the hash known or forgotten.
-func (db *DB) settle(hash string, known bool) {
-	var prev any
-	if known {
-		prev, _ = db.known.Swap(hash, true)
-	} else {
-		prev, _ = db.known.LoadAndDelete(hash)
-	}
-	if c, ok := prev.(*claim); ok {
-		close(c.done)
-	}
 }
 
 // Record queues hash (with the file name it was stored under) for writing, ending any
@@ -438,6 +279,20 @@ func (db *DB) record(r record) error {
 		db.queue <- r
 	}
 	return nil
+}
+
+// waitWritten returns once everything recorded so far is written, or has failed to be
+// (see [DB.Err]), so that a query sees it.
+func (db *DB) waitWritten() {
+	db.mu.RLock()
+	if db.closed || db.readOnly {
+		db.mu.RUnlock()
+		return
+	}
+	written := make(chan struct{})
+	db.queue <- record{written: written}
+	db.mu.RUnlock()
+	<-written
 }
 
 // Err returns the first background write error, if any.
@@ -484,19 +339,11 @@ func (db *DB) closeSQL() error {
 	if db.fileStmt != nil {
 		db.fileStmt.Close()
 	}
-	return db.sql.Close()
-}
-
-func (db *DB) inSQL(hash string) (bool, error) {
-	if _, ok := db.pruned.Load(hash); ok {
-		return false, nil
+	err := db.sql.Close()
+	if db.snapshot != "" {
+		os.RemoveAll(db.snapshot)
 	}
-	var one int
-	err := db.existsStmt.QueryRow(hash).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return err == nil, err
+	return err
 }
 
 // writer drains the queue, committing whatever has accumulated (up to maxBatch) in
@@ -518,6 +365,11 @@ func (db *DB) writer() {
 			}
 		}
 		db.flush(batch)
+		for _, r := range batch {
+			if r.written != nil {
+				close(r.written)
+			}
+		}
 	}
 }
 
@@ -537,6 +389,9 @@ func (db *DB) flush(batch []record) {
 	fileStmt := tx.Stmt(db.fileStmt)
 	defer fileStmt.Close()
 	for _, r := range batch {
+		if r.written != nil {
+			continue
+		}
 		_, err := stmt.Exec(r.hash, r.filename)
 		if err == nil && r.file != nil {
 			_, err = fileStmt.Exec(r.file.Path, r.file.Size, r.file.ModTime, r.hash)

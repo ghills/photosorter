@@ -1,6 +1,7 @@
 package source
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -28,8 +29,9 @@ type Inputs struct {
 }
 
 // Open opens every input, sharing one sidecar index between them. On error, any
-// sources already opened are closed and nil is returned.
-func Open(in Inputs) (sources []Source, err error) {
+// sources already opened are closed and nil is returned. Cancelling ctx stops it with
+// ctx's error.
+func Open(ctx context.Context, in Inputs) (sources []Source, err error) {
 	defer func() {
 		if err != nil {
 			CloseAll(sources)
@@ -42,7 +44,7 @@ func Open(in Inputs) (sources []Source, err error) {
 		if pathsOverlap(dir, in.Library) {
 			return sources, fmt.Errorf("input folder %s and library %s must not contain one another", dir, in.Library)
 		}
-		src, err := OpenFolder(dir, in.Filter, sidecars)
+		src, err := OpenFolder(ctx, dir, in.Filter, sidecars)
 		if err != nil {
 			return sources, fmt.Errorf("cannot read input folder: %w", err)
 		}
@@ -55,6 +57,9 @@ func Open(in Inputs) (sources []Source, err error) {
 			return sources, err
 		}
 		for _, p := range paths {
+			if err := ctx.Err(); err != nil {
+				return sources, err
+			}
 			src, err := OpenZip(p, in.Filter, sidecars)
 			if err != nil {
 				return sources, fmt.Errorf("cannot open zip %s: %w", p, err)

@@ -244,3 +244,29 @@ func TestReport_Print(t *testing.T) {
 		t.Error("zero-count optional rows should be hidden")
 	}
 }
+
+// Files of other types stay out of the library, so the summary must say so: one of them
+// could be a photo, and the input may be deleted after the import.
+func TestRun_ReportsIgnoredTypes(t *testing.T) {
+	im, _ := newTestImporter(t, Options{})
+	report := run(t, im, []source.Source{
+		listSource{ignored: map[string]int{".dng": 2, "": 1}},
+		listSource{ignored: map[string]int{".dng": 1, ".mpg": 3}},
+	})
+	var buf bytes.Buffer
+	report.Print(&buf)
+	if want := "Other file types left out   : 7 (.dng 3, .mpg 3, no extension 1)"; !strings.Contains(buf.String(), want) {
+		t.Errorf("report missing %q:\n%s", want, buf.String())
+	}
+}
+
+// A file can get a name in the library that works on every system, whatever the zip calls it.
+func TestRun_MakesNamesPortable(t *testing.T) {
+	im, _ := newTestImporter(t, Options{})
+	run(t, im, sourceOf(
+		newMemFile("caf\xe9_20230514.jpg", "old encoding"),
+		newMemFile("Takeout/Google Photos/What: now?/IMG_20230516.jpg", "album"),
+	))
+	readFile(t, im.opts.Library, "2023/2023-05-14", "caf__20230514.jpg")
+	readFile(t, im.opts.Library, "Albums/What_ now_", "IMG_20230516.jpg")
+}

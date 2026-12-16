@@ -2,8 +2,6 @@ package xmp
 
 import (
 	"encoding/xml"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -58,23 +56,6 @@ func TestFields_Empty(t *testing.T) {
 	}
 	if (Fields{Rating: 5}).Empty() {
 		t.Error("a rating is something to write")
-	}
-}
-
-func TestWriteSidecar(t *testing.T) {
-	media := filepath.Join(t.TempDir(), "IMG_1234.jpg")
-	sc, err := WriteSidecar(media, Fields{Description: "first"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sc != media+".xmp" {
-		t.Errorf("sidecar path = %s", sc)
-	}
-	if _, err := WriteSidecar(media, Fields{Description: "second"}); !os.IsExist(err) {
-		t.Errorf("second write: err = %v, want an exists error", err)
-	}
-	if b, _ := os.ReadFile(sc); !strings.Contains(string(b), "first") {
-		t.Errorf("existing sidecar was replaced:\n%s", b)
 	}
 }
 

@@ -87,6 +87,18 @@ func TestSidecarIndex_TruncatedPrefersLongest(t *testing.T) {
 	}
 }
 
+// Files without a sidecar, such as the video half of a live photo, are common. Looking
+// for one must not get slower as the folder grows.
+func BenchmarkSidecarIndex_FindNone(b *testing.B) {
+	idx := NewSidecarIndex()
+	for i := range 20000 {
+		idx.Add(fmt.Sprintf("d/%08d-aaaa-bbbb-cccc-dddddddddddd.jpg.json", i), nil)
+	}
+	for range b.N {
+		idx.Find("d/00000001-eeee-bbbb-cccc-dddddddddddd.mp4")
+	}
+}
+
 func TestSidecarIndex_ConcurrentFind(t *testing.T) {
 	var paths []string
 	for i := 0; i < 50; i++ {

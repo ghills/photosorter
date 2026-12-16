@@ -1,8 +1,12 @@
 package importer
 
 import (
+	"cmp"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
+	"strings"
 	"sync"
 )
 
@@ -19,8 +23,8 @@ type Report struct {
 	DateConflicts int
 
 	// XMPWritten counts XMP sidecars written (in a dry run, that would be written) for
-	// files dated from their Takeout sidecar. XMPFailed counts those that could not be written; the files were still
-	// imported, and the log says why.
+	// files dated from their Takeout sidecar. XMPFailed counts those that could not be
+	// written; the files were still imported, and the log says why.
 	XMPWritten, XMPFailed int
 
 	Duplicates  int // already in the library (or earlier in this run)
@@ -28,6 +32,11 @@ type Report struct {
 	Failed      int // could not be imported; see the log
 	Interrupted int // aborted mid-copy by cancellation; safe to re-run
 	Unreadable  int // paths a folder source could not read
+
+	// Ignored counts input files of types that aren't imported, by extension (see
+	// [source.Source]). They are reported because someone may delete the input after an
+	// import, and one of those types could be a photo format.
+	Ignored map[string]int
 }
 
 // TotalImported is the number of files imported, whatever their date source.
@@ -56,7 +65,7 @@ var optionalSources = map[DateSource]bool{DateForced: true, DateFallback: true}
 
 // Print writes the report as an aligned table.
 func (r Report) Print(w io.Writer) {
-	row := func(label string, n int) { fmt.Fprintf(w, "%-28s: %d\n", label, n) }
+	row := func(label string, value any) { fmt.Fprintf(w, "%-28s: %v\n", label, value) }
 
 	fmt.Fprintln(w, "\n--- Summary ---")
 	if r.DryRun {
@@ -88,9 +97,35 @@ func (r Report) Print(w io.Writer) {
 	if r.Unreadable > 0 {
 		row("Unreadable paths skipped", r.Unreadable)
 	}
+	if len(r.Ignored) > 0 {
+		row("Other file types left out", r.ignoredSummary())
+	}
 	if r.Interrupted > 0 {
 		row("Interrupted (safe to re-run)", r.Interrupted)
 	}
+}
+
+// ignoredSummary describes Ignored, most common type first: "12 (.dng 10, .mpg 2)".
+func (r Report) ignoredSummary() string {
+	const maxTypes = 6
+	total := 0
+	exts := make([]string, 0, len(r.Ignored))
+	for ext, n := range r.Ignored {
+		total += n
+		exts = append(exts, ext)
+	}
+	slices.SortFunc(exts, func(a, b string) int {
+		return cmp.Or(cmp.Compare(r.Ignored[b], r.Ignored[a]), cmp.Compare(a, b))
+	})
+	var types []string
+	for i, ext := range exts {
+		if i == maxTypes {
+			types = append(types, "...")
+			break
+		}
+		types = append(types, fmt.Sprintf("%s %d", cmp.Or(ext, "no extension"), r.Ignored[ext]))
+	}
+	return fmt.Sprintf("%d (%s)", total, strings.Join(types, ", "))
 }
 
 // tally accumulates a Report from concurrent workers.
@@ -100,7 +135,7 @@ type tally struct {
 }
 
 func newTally(dryRun bool) *tally {
-	return &tally{r: Report{DryRun: dryRun, Imported: make(map[DateSource]int)}}
+	return &tally{r: Report{DryRun: dryRun, Imported: make(map[DateSource]int), Ignored: make(map[string]int)}}
 }
 
 func (t *tally) add(update func(*Report)) {
@@ -114,9 +149,6 @@ func (t *tally) report() Report {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	r := t.r
-	r.Imported = make(map[DateSource]int, len(t.r.Imported))
-	for k, v := range t.r.Imported {
-		r.Imported[k] = v
-	}
+	r.Imported, r.Ignored = maps.Clone(r.Imported), maps.Clone(r.Ignored)
 	return r
 }

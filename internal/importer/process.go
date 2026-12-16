@@ -2,7 +2,7 @@ package importer
 
 import (
 	"context"
-	"io"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -41,14 +41,15 @@ type result struct {
 
 // importFile runs the per-file pipeline described in the package documentation.
 func (im *Importer) importFile(ctx context.Context, f source.File) (result, error) {
-	// 1. Hash, keeping small files in memory for the steps below.
-	hash, f, release, err := im.hashAndBuffer(ctx, f)
+	// 1. Read and hash the content, keeping it at hand for the steps below.
+	c, err := im.read(ctx, f)
 	if err != nil {
 		return result{}, err
 	}
-	defer release()
+	defer im.discard(c)
 
 	// 2. Claim the hash so concurrent workers can't both import identical content.
+	hash := c.hash
 	claimed, err := im.db.Claim(hash)
 	if err != nil {
 		return result{}, err
@@ -63,18 +64,28 @@ func (im *Importer) importFile(ctx context.Context, f source.File) (result, erro
 		}
 	}()
 
+	// New content that isn't in memory is dated from its temp copy.
+	if !im.opts.DryRun && c.buf == nil {
+		if err := im.stage(ctx, c); err != nil {
+			return result{}, err
+		}
+		if c.hash != hash {
+			return result{}, errors.New("the file changed while it was being read")
+		}
+	}
+
 	// 3. Skip motion-photo clips and other very short videos. They are not recorded, so
 	// a later run with a lower threshold can still import them.
-	movie := readMovie(f)
+	movie := readMovie(c)
 	if im.isShortVideo(movie) {
 		return result{outcome: shortVideo}, nil
 	}
 
 	// 4 & 5. Date the file and choose its folder.
-	meta := sync.OnceValue(func() takeout.Metadata { return readSidecar(f) })
-	date := im.dateFile(f, movie, meta)
+	meta := sync.OnceValue(func() takeout.Metadata { return readSidecar(c) })
+	date := im.dateFile(c, movie, meta)
 	dir := im.opts.Layout.Dir(f.Name(), date.t, date.prec, date.src)
-	rel := filepath.Join(dir, filepath.Base(f.Name()))
+	rel := filepath.Join(dir, fileName(f.Name()))
 	var fields xmp.Fields
 	if !im.opts.NoXMP && date.fromSidecar() {
 		fields = xmpFields(meta(), date)
@@ -90,11 +101,14 @@ func (im *Importer) importFile(ctx context.Context, f source.File) (result, erro
 		return res, nil
 	}
 
-	// 6. Copy under a free name, date its modification time, then record the hash.
+	// 6. Put the copy under a free name, date its modification time, then record the hash.
+	if err := im.stage(ctx, c); err != nil {
+		return result{}, err
+	}
 	if err := os.MkdirAll(filepath.Join(im.opts.Library, dir), 0755); err != nil {
 		return result{}, err
 	}
-	written, err := writeFile(ctx, f, filepath.Join(im.opts.Library, rel), im.tempDir())
+	written, err := library.PlaceFile(c.temp, filepath.Join(im.opts.Library, rel))
 	if err != nil {
 		return result{}, err
 	}
@@ -116,7 +130,7 @@ func (im *Importer) importFile(ctx context.Context, f source.File) (result, erro
 
 	// 7. Carry the sidecar's metadata over, if the date came from it.
 	if !fields.Empty() {
-		if sc, err := xmp.WriteSidecar(written, fields); err != nil {
+		if sc, err := im.writeSidecar(written, fields); err != nil {
 			res.xmpErr = err
 		} else {
 			res.xmp, _ = filepath.Rel(im.opts.Library, sc)
@@ -124,11 +138,6 @@ func (im *Importer) importFile(ctx context.Context, f source.File) (result, erro
 	}
 	return res, nil
 }
-
-// maxMovieScan is how far into a non-seekable stream (a zip entry too large to buffer)
-// readMovie reads before giving up. Without a seek, a video whose moov box sits after
-// its media data would otherwise be decompressed in full.
-const maxMovieScan = 64 << 20
 
 // readMovie returns f's MP4/QuickTime movie header, or nil if f is not such a video or
 // the header can't be read. It is read once and used for both the short-video check
@@ -142,11 +151,7 @@ func readMovie(f source.File) *media.MovieHeader {
 		return nil
 	}
 	defer rc.Close()
-	var r io.Reader = rc
-	if _, ok := rc.(io.Seeker); !ok {
-		r = io.LimitReader(rc, maxMovieScan)
-	}
-	h, err := media.ReadMovieHeader(r)
+	h, err := media.ReadMovieHeader(rc)
 	if err != nil {
 		return nil
 	}

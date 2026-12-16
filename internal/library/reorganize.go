@@ -125,8 +125,12 @@ func Reorganize(ctx context.Context, root string, db *DB, opts ReorganizeOptions
 		if m := yearPrefix.FindStringSubmatch(name); m != nil {
 			c.year = m[1]
 		} else {
-			files, unreadable := mediaUnder(filepath.Join(root, name), opts.Filter)
-			if unreadable {
+			m, err := Scan(ctx, filepath.Join(root, name), opts.Filter)
+			if err != nil {
+				return res, err
+			}
+			files := m.Paths
+			if len(m.Unreadable) > 0 { // the year can't be known without every file
 				res.Skipped = append(res.Skipped, Skip{name, "some paths could not be read"})
 				continue
 			}
@@ -156,10 +160,10 @@ func Reorganize(ctx context.Context, root string, db *DB, opts ReorganizeOptions
 		return res, err
 	}
 
-	r := reorganizer{root: root, db: db, dryRun: opts.DryRun, filter: opts.Filter, res: &res}
+	r := reorganizer{ctx: ctx, root: root, db: db, dryRun: opts.DryRun, filter: opts.Filter, res: &res}
 	for _, c := range candidates {
-		if err := ctx.Err(); err != nil {
-			return res, err
+		if r.stopped() {
+			break
 		}
 		if c.year == "" {
 			year, reason := commonYear(c.files, years)
@@ -178,10 +182,12 @@ func Reorganize(ctx context.Context, root string, db *DB, opts ReorganizeOptions
 	}
 	if r.mediaRemoved > 0 {
 		if n, ok, _ := db.LibraryFiles(); ok {
-			return res, db.SetLibraryFiles(max(n-r.mediaRemoved, 0))
+			if err := db.SetLibraryFiles(max(n-r.mediaRemoved, 0)); err != nil {
+				return res, err
+			}
 		}
 	}
-	return res, nil
+	return res, ctx.Err()
 }
 
 // skipped reports whether name is one of skip. Case is ignored, as many filesystems
@@ -193,21 +199,6 @@ func skipped(name string, skip []string) bool {
 		}
 	}
 	return false
-}
-
-// mediaUnder lists the media files under dir. unreadable is set if any path could
-// not be read, since the folder's year can then not be known.
-func mediaUnder(dir string, filter media.Filter) (files []string, unreadable bool) {
-	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		switch {
-		case err != nil:
-			unreadable = true
-		case !d.IsDir() && filter.MatchIn(dir, p):
-			files = append(files, p)
-		}
-		return nil
-	})
-	return files, unreadable
 }
 
 // fileYear returns the year the media file at path was taken, from its EXIF data, a
@@ -272,6 +263,7 @@ func commonYear(files []string, years map[string]int) (year, reason string) {
 
 // reorganizer carries out the moves of one Reorganize call.
 type reorganizer struct {
+	ctx    context.Context
 	root   string
 	db     *DB
 	dryRun bool
@@ -280,13 +272,21 @@ type reorganizer struct {
 
 	// mediaRemoved counts duplicate media files removed, for the library file count.
 	mediaRemoved int
-	// dbErr is the first database failure; the run stops reporting it.
+	// dbErr is the first database failure, which ends the run.
 	dbErr error
 }
 
 func (r *reorganizer) abs(rel string) string { return filepath.Join(r.root, rel) }
 
+// stopped reports whether the run should end early: it was cancelled, or the database
+// failed.
+func (r *reorganizer) stopped() bool { return r.ctx.Err() != nil || r.dbErr != nil }
+
+// fail records that the path rel could not be moved. Being cancelled isn't a failure.
 func (r *reorganizer) fail(rel string, err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
 	r.res.Failed = append(r.res.Failed, fmt.Sprintf("%s: %v", rel, err))
 }
 
@@ -315,7 +315,7 @@ func (r *reorganizer) moveFolder(from, to string) {
 	default:
 		failed := len(r.res.Failed)
 		r.mergeDir(from, to)
-		if len(r.res.Failed) == failed {
+		if len(r.res.Failed) == failed && !r.stopped() {
 			r.res.Moved = append(r.res.Moved, Move{From: from, To: to, Merged: true})
 		}
 	}
@@ -362,7 +362,7 @@ func (r *reorganizer) mergeDir(from, to string) {
 		default:
 			r.moveSidecar(src, r.mergeFile(src, dst), files)
 		}
-		if r.dbErr != nil {
+		if r.stopped() {
 			return
 		}
 	}
@@ -404,7 +404,7 @@ func (r *reorganizer) moved(from, to string) {
 // copy is removed, different content is moved under a "_N" name. It returns the name
 // the content now has, or "" on failure.
 func (r *reorganizer) mergeFile(from, to string) string {
-	same, hash, err := sameContent(r.abs(from), r.abs(to))
+	same, hash, err := sameContent(r.ctx, r.abs(from), r.abs(to))
 	if err != nil {
 		r.fail(from, err)
 		return ""
@@ -415,6 +415,9 @@ func (r *reorganizer) mergeFile(from, to string) string {
 			if err := os.Remove(r.abs(from)); err != nil {
 				r.fail(from, err)
 				return ""
+			}
+			if err := r.db.ForgetFiles([]string{filepath.ToSlash(from)}); err != nil {
+				r.dbErr = err
 			}
 		}
 		r.res.Duplicates = append(r.res.Duplicates, from)
@@ -457,7 +460,7 @@ func (r *reorganizer) moveSidecar(from, to string, files map[string]bool) {
 	case err != nil:
 		r.fail(src, err)
 	default:
-		same, _, err := sameContent(r.abs(src), r.abs(dst))
+		same, _, err := sameContent(r.ctx, r.abs(src), r.abs(dst))
 		switch {
 		case err != nil:
 			r.fail(src, err)
@@ -486,8 +489,8 @@ func freeName(path, root string) string {
 
 // sameContent reports whether the files a and b hold the same bytes, and returns a's
 // content hash.
-func sameContent(a, b string) (same bool, hashA string, err error) {
-	hashA, err = hashFile(a)
+func sameContent(ctx context.Context, a, b string) (same bool, hashA string, err error) {
+	hashA, err = hashFile(ctx, a)
 	if err != nil {
 		return false, "", err
 	}
@@ -501,18 +504,9 @@ func sameContent(a, b string) (same bool, hashA string, err error) {
 			return false, hashA, nil
 		}
 	}
-	hashB, err := hashFile(b)
+	hashB, err := hashFile(ctx, b)
 	if err != nil {
 		return false, "", err
 	}
 	return hashA == hashB, hashA, nil
-}
-
-func hashFile(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	return Hash(f)
 }

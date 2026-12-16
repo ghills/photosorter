@@ -27,10 +27,18 @@ func TestReadMetadata(t *testing.T) {
 }
 
 func TestTimestamp_Invalid(t *testing.T) {
-	for _, v := range []string{"", "abc", "-5", "0"} {
+	for _, v := range []string{"", "abc", "0", "-5", "-50400", "-99999999999", "1000000000000000000"} {
 		if _, ok := (Timestamp{Timestamp: v}).Time(); ok {
 			t.Errorf("Timestamp %q should be rejected", v)
 		}
+	}
+}
+
+// A scan can be given its real date in Google Photos.
+func TestTimestamp_Before1970(t *testing.T) {
+	got, ok := (Timestamp{Timestamp: "-473385600"}).Time()
+	if want := time.Date(1955, 1, 1, 0, 0, 0, 0, time.UTC); !ok || !got.Equal(want) {
+		t.Errorf("Time = %v, %v; want %v", got, ok, want)
 	}
 }
 

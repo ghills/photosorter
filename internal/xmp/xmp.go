@@ -1,4 +1,4 @@
-// Package xmp writes XMP sidecar files: metadata stored next to a media file, as
+// Package xmp encodes XMP sidecar files: metadata stored next to a media file, as
 // IMG_1234.jpg.xmp, instead of inside it. digiKam, darktable, ExifTool and others read
 // sidecars named this way, and the media file itself is never modified.
 package xmp
@@ -8,7 +8,6 @@ import (
 	"encoding/xml"
 	"fmt"
 	"math"
-	"os"
 	"strconv"
 	"time"
 )
@@ -117,23 +116,4 @@ func escape(s string) string {
 	var b bytes.Buffer
 	xml.EscapeText(&b, []byte(s)) // only fails if the writer does
 	return b.String()
-}
-
-// WriteSidecar writes f as the sidecar for the media file at path and returns the
-// sidecar's path. An existing sidecar is never replaced: that is an error.
-func WriteSidecar(path string, f Fields) (string, error) {
-	sc := SidecarPath(path)
-	out, err := os.OpenFile(sc, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
-	if err != nil {
-		return "", err
-	}
-	_, err = out.Write(Encode(f))
-	if cerr := out.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		os.Remove(sc)
-		return "", err
-	}
-	return sc, nil
 }

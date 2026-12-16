@@ -11,6 +11,8 @@ func TestAlbumName(t *testing.T) {
 		{"Takeout/Google Photos/Photos from 2023/IMG_1234.jpg", ""},
 		{"Takeout/Google Photos/2023-01-01/IMG_1234.jpg", ""},
 		{"Takeout/Google Photos/Untitled Album/video.mp4", "Untitled Album"},
+		{"Takeout/Google Photos/Photos from Grandma/scan.jpg", "Photos from Grandma"},
+		{"Takeout/Google Photos/Photos from 2023 trip/IMG_1234.jpg", "Photos from 2023 trip"},
 		{"SomeOtherFolder/IMG_1234.jpg", ""},
 		{"Google Photos/Album at Root/file.png", "Album at Root"},
 		{"Google Photos/IMG_1234.jpg", ""}, // file directly in Google Photos
